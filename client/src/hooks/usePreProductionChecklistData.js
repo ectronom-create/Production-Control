@@ -1,4 +1,10 @@
-import { useState, useEffect, useMemo, useCallback } from "react";
+// Pre-shift checklist: form state, history and saving.
+//
+// One record per date + shift + supervisor. Saving again updates that record.
+// Rows live in `pre_production_checklists`, a table shared with crew snapshots
+// (form_no = CREW_FORM_NO), which this page ignores.
+
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { supabase } from "../supabaseClient";
 import {
   CHECKLIST_ITEMS,
@@ -9,147 +15,292 @@ import {
 } from "../constants/checklistData";
 import { getTodayString, toLocalDateStr } from "../utils/date";
 
-// Night shift after midnight still belongs to the previous day's date
+const TABLE = "pre_production_checklists";
+const TOAST_MS = 5000;
+
+export const ITEM_STATUS = { PASS: "PASS", FAIL: "FAIL", PENDING: "PENDING" };
+export const ATTENDANCE_STATUS = { PRESENT: "PRESENT", LATE: "LATE", ABSENT: "ABSENT", UNMARKED: "UNMARKED" };
+
+// Stored status values — kept identical to older records.
+const RECORD_STATUS = {
+  READY: "LINE_CLEARED_PASS",
+  NOT_READY: "CRITICAL_BLOCKER",
+  INCOMPLETE: "IN_PROGRESS",
+};
+
+// ─── Pure helpers ────────────────────────────────────────────────────────────
+
+// A night shift that runs past midnight still belongs to the previous day.
 function getInitialDate() {
   const now = new Date();
-  if (now.getHours() < 6) {
-    const prev = new Date(now);
-    prev.setDate(prev.getDate() - 1);
-    return toLocalDateStr(prev);
-  }
-  return getTodayString();
+  if (now.getHours() >= 6) return getTodayString();
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  return toLocalDateStr(yesterday);
 }
+
+const norm = (s) => (s || "").trim().toLowerCase();
 
 function emptyItems() {
-  const m = {};
-  CHECKLIST_ITEMS.forEach((it) => {
-    m[it.id] = { status: "PENDING", note: "" };
-  });
-  return m;
+  return Object.fromEntries(
+    CHECKLIST_ITEMS.map((it) => [it.id, { status: ITEM_STATUS.PENDING, note: "" }]),
+  );
 }
 
-function parseSupervisor(teamName) {
+function supervisorOf(operator) {
   try {
-    return JSON.parse(teamName)?.supervisor || "";
+    return JSON.parse(operator.team_name)?.supervisor || "";
   } catch {
     return "";
   }
 }
 
-function readLocal() {
+function itemsFromRecord(record) {
+  const items = emptyItems();
+  const details = record?.item_details || {};
+  CHECKLIST_ITEMS.forEach((it) => {
+    const v = details[it.id];
+    if (v && typeof v === "object") {
+      items[it.id] = { status: v.status || ITEM_STATUS.PENDING, note: v.note || "" };
+    }
+  });
+  return items;
+}
+
+// Old records kept attendance under item "chk-0".
+export function attendanceOfRecord(record) {
+  const d = record?.item_details || {};
+  return d.attendance || d["chk-0"]?.attendance || [];
+}
+
+function attendanceMapFromRecord(record) {
+  const map = {};
+  attendanceOfRecord(record).forEach((a) => {
+    if (a?.id != null && a.status && a.status !== ATTENDANCE_STATUS.UNMARKED) {
+      map[a.id] = { status: a.status, reason: a.reason || "" };
+    }
+  });
+  return map;
+}
+
+function computeStats(itemStatuses) {
+  const total = CHECKLIST_ITEMS.length;
+  let passed = 0;
+  let failed = 0;
+  CHECKLIST_ITEMS.forEach((it) => {
+    const st = itemStatuses[it.id]?.status;
+    if (st === ITEM_STATUS.PASS) passed++;
+    else if (st === ITEM_STATUS.FAIL) failed++;
+  });
+  const pending = total - passed - failed;
+  const overallStatus =
+    failed > 0 ? RECORD_STATUS.NOT_READY : pending === 0 ? RECORD_STATUS.READY : RECORD_STATUS.INCOMPLETE;
+  return {
+    total,
+    passed,
+    failed,
+    pending,
+    checked: passed + failed,
+    readinessPct: total ? Math.round((passed / total) * 100) : 0,
+    overallStatus,
+  };
+}
+
+function computeAttendanceStats(list) {
+  const s = { total: list.length, present: 0, late: 0, absent: 0, unmarked: 0 };
+  list.forEach((a) => {
+    if (a.status === ATTENDANCE_STATUS.PRESENT) s.present++;
+    else if (a.status === ATTENDANCE_STATUS.LATE) s.late++;
+    else if (a.status === ATTENDANCE_STATUS.ABSENT) s.absent++;
+    else s.unmarked++;
+  });
+  return s;
+}
+
+// Returns an error message, or "" when the form can be saved.
+function validateForm({ itemStatuses, attendanceList, supervisorName }, isArabic) {
+  if (!supervisorName.trim()) return isArabic ? "اختر المشرف." : "Select a supervisor.";
+
+  const missingNote = CHECKLIST_ITEMS.find(
+    (it) => itemStatuses[it.id]?.status === ITEM_STATUS.FAIL && !itemStatuses[it.id]?.note?.trim(),
+  );
+  if (missingNote) {
+    return isArabic
+      ? `اكتب وصف المشكلة في البند: ${missingNote.arabicTitle}`
+      : `Describe the problem for: ${missingNote.title}`;
+  }
+
+  const absentNoReason = attendanceList.find(
+    (a) => a.status === ATTENDANCE_STATUS.ABSENT && !a.reason.trim(),
+  );
+  if (absentNoReason) {
+    return isArabic
+      ? `اكتب سبب غياب ${absentNoReason.name}`
+      : `Enter an absence reason for ${absentNoReason.name}`;
+  }
+  return "";
+}
+
+function buildPayload({ activeDate, activeShift, supervisorName, stats, itemStatuses, attendanceList, generalNotes }) {
+  return {
+    form_no: CHECKLIST_FORM_NO,
+    rev: "01",
+    date: activeDate,
+    shift: activeShift,
+    supervisor: supervisorName.trim(),
+    status: stats.overallStatus,
+    readiness_pct: stats.readinessPct,
+    passed_count: stats.passed,
+    failed_count: stats.failed,
+    total_items: stats.total,
+    item_details: {
+      ...itemStatuses,
+      attendance: attendanceList.map(({ id, name, company_id, status, reason }) => ({
+        id,
+        name,
+        company_id,
+        status,
+        reason,
+      })),
+    },
+    general_notes: generalNotes.trim(),
+  };
+}
+
+// Writes the record. Throws when the database refuses it — including the silent
+// case where RLS lets the request through but changes no row.
+async function writeRecord(existingId, payload) {
+  const query = existingId
+    ? supabase.from(TABLE).update(payload).eq("id", existingId).select()
+    : supabase.from(TABLE).insert([{ ...payload, created_at: new Date().toISOString() }]).select();
+  const { data, error } = await query;
+  if (error) throw error;
+  if (!data?.length) {
+    throw new Error(existingId ? "No permission to update this record" : "Record was not stored");
+  }
+  return data[0];
+}
+
+// Records cached from an old offline save carry a Date.now() id, not a DB id.
+const isDbId = (id) => Number.isInteger(id) && id < 1e12;
+
+function readCache() {
   try {
-    return JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEY) || "[]");
+    const rows = JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEY) || "[]");
+    return Array.isArray(rows) ? rows.filter((r) => r.form_no !== CREW_FORM_NO) : [];
   } catch {
     return [];
   }
 }
 
+function writeCache(rows) {
+  try {
+    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(rows));
+  } catch {
+    /* storage full or blocked — the cache is only a fallback */
+  }
+}
+
+// ─── Hook ────────────────────────────────────────────────────────────────────
+
 export function usePreProductionChecklistData(user) {
   const isAdmin = user?.access === "admin";
   const isSupervisor = user?.access === "supervisor";
 
-  // ── Form header ──
+  // Form header
   const [activeDate, setActiveDate] = useState(getInitialDate);
   const [activeShift, setActiveShift] = useState(getInitialShift);
-  const [supervisorName, setSupervisorName] = useState(user?.name || "");
+  // A supervisor fills their own form; an admin picks one from the list.
+  const [supervisorName, setSupervisorName] = useState(isSupervisor ? user?.name || "" : "");
   const [generalNotes, setGeneralNotes] = useState("");
 
-  // ── Checklist items: { [itemId]: { status: PASS|FAIL|PENDING, note } } ──
+  // { [itemId]: { status: PASS|FAIL|PENDING, note } }
   const [itemStatuses, setItemStatuses] = useState(emptyItems);
-
-  // ── People ──
-  const [allOperators, setAllOperators] = useState([]);
-  const [supervisors, setSupervisors] = useState([]);
-  // attendance: { [operatorId]: { status: PRESENT|LATE|ABSENT, reason } }
+  // { [operatorId]: { status: PRESENT|LATE|ABSENT, reason } }
   const [attendance, setAttendance] = useState({});
 
-  // ── History ──
+  // People
+  const [allOperators, setAllOperators] = useState([]);
+  const [supervisors, setSupervisors] = useState([]);
+
+  // History + UI
   const [historyRecords, setHistoryRecords] = useState([]);
   const [loading, setLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [toast, setToast] = useState(null); // { type: 'success'|'error', text }
   const [printRecord, setPrintRecord] = useState(undefined); // undefined = closed, null = current form
 
-  const showToast = (type, text) => {
+  const toastTimer = useRef(null);
+  const showToast = useCallback((type, text) => {
+    clearTimeout(toastTimer.current);
     setToast({ type, text });
-    setTimeout(() => setToast(null), 5000);
-  };
+    toastTimer.current = setTimeout(() => setToast(null), TOAST_MS);
+  }, []);
+  useEffect(() => () => clearTimeout(toastTimer.current), []);
 
-  // Load operators & supervisors once
+  // ── People ──
   useEffect(() => {
+    let alive = true;
     supabase
       .from("users")
       .select("id,name,company_id,access,team_name")
       .in("access", ["operator", "supervisor"])
       .order("name")
-      .then(({ data }) => {
+      .then(({ data, error }) => {
+        if (!alive) return;
+        if (error) console.warn("Checklist: could not load users", error);
         const rows = data || [];
         setAllOperators(rows.filter((u) => u.access === "operator"));
         setSupervisors(rows.filter((u) => u.access === "supervisor"));
       });
+    return () => {
+      alive = false;
+    };
   }, []);
 
-  // Supervisors always work on their own team
+  // A supervisor always works on their own team.
   useEffect(() => {
     if (isSupervisor && user?.name) setSupervisorName(user.name);
-  }, [isSupervisor, user]);
+  }, [isSupervisor, user?.name]);
 
-  // Admin with no supervisor chosen → default to first supervisor
+  // An admin starts on the first supervisor. A name picked by opening an old
+  // record is kept even if that supervisor is no longer in the list.
   useEffect(() => {
-    if (isAdmin && !supervisorName && supervisors.length) {
-      setSupervisorName(supervisors[0].name);
-    }
+    if (isAdmin && !supervisorName && supervisors.length) setSupervisorName(supervisors[0].name);
   }, [isAdmin, supervisorName, supervisors]);
 
-  // Operators that belong to the selected supervisor
-  const teamOperators = useMemo(() => {
-    const key = (supervisorName || "").trim().toLowerCase();
-    return allOperators.filter(
-      (op) => parseSupervisor(op.team_name).trim().toLowerCase() === key,
-    );
-  }, [allOperators, supervisorName]);
-
-  // Attendance list joined with operator info
-  const attendanceList = useMemo(
-    () =>
-      teamOperators.map((op) => ({
+  const attendanceList = useMemo(() => {
+    const key = norm(supervisorName);
+    return allOperators
+      .filter((op) => norm(supervisorOf(op)) === key)
+      .map((op) => ({
         id: op.id,
         name: op.name,
         company_id: op.company_id,
-        status: attendance[op.id]?.status || "UNMARKED",
+        status: attendance[op.id]?.status || ATTENDANCE_STATUS.UNMARKED,
         reason: attendance[op.id]?.reason || "",
-      })),
-    [teamOperators, attendance],
-  );
+      }));
+  }, [allOperators, supervisorName, attendance]);
 
-  const attendanceStats = useMemo(() => {
-    const s = { total: attendanceList.length, present: 0, late: 0, absent: 0, unmarked: 0 };
-    attendanceList.forEach((a) => {
-      if (a.status === "PRESENT") s.present++;
-      else if (a.status === "LATE") s.late++;
-      else if (a.status === "ABSENT") s.absent++;
-      else s.unmarked++;
-    });
-    return s;
-  }, [attendanceList]);
+  const attendanceStats = useMemo(() => computeAttendanceStats(attendanceList), [attendanceList]);
 
   const setOperatorStatus = (opId, status) =>
     setAttendance((prev) => ({
       ...prev,
-      [opId]: { status, reason: status === "PRESENT" ? "" : prev[opId]?.reason || "" },
+      [opId]: { status, reason: status === ATTENDANCE_STATUS.PRESENT ? "" : prev[opId]?.reason || "" },
     }));
 
   const setOperatorReason = (opId, reason) =>
     setAttendance((prev) => ({
       ...prev,
-      [opId]: { status: prev[opId]?.status || "ABSENT", reason },
+      [opId]: { status: prev[opId]?.status || ATTENDANCE_STATUS.ABSENT, reason },
     }));
 
   const markRestPresent = () =>
     setAttendance((prev) => {
       const next = { ...prev };
-      teamOperators.forEach((op) => {
-        if (!next[op.id]?.status) next[op.id] = { status: "PRESENT", reason: "" };
+      attendanceList.forEach((a) => {
+        if (!next[a.id]?.status) next[a.id] = { status: ATTENDANCE_STATUS.PRESENT, reason: "" };
       });
       return next;
     });
@@ -159,16 +310,17 @@ export function usePreProductionChecklistData(user) {
     setLoading(true);
     try {
       const { data, error } = await supabase
-        .from("pre_production_checklists")
+        .from(TABLE)
         .select("*")
         .neq("form_no", CREW_FORM_NO)
         .order("date", { ascending: false })
         .order("id", { ascending: false });
       if (error) throw error;
       setHistoryRecords(data || []);
-      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(data || []));
-    } catch {
-      setHistoryRecords(readLocal().filter((r) => r.form_no !== CREW_FORM_NO));
+      writeCache(data || []);
+    } catch (e) {
+      console.warn("Checklist: could not load history, using cache", e);
+      setHistoryRecords(readCache());
     } finally {
       setLoading(false);
     }
@@ -178,45 +330,25 @@ export function usePreProductionChecklistData(user) {
     loadHistory();
   }, [loadHistory]);
 
-  // The saved record (if any) for the selected date + shift + supervisor
+  // The saved record for the selected date + shift + supervisor, if any.
   const existingRecord = useMemo(
     () =>
       historyRecords.find(
         (r) =>
           r.date === activeDate &&
           r.shift === activeShift &&
-          (r.supervisor || "").trim().toLowerCase() ===
-            (supervisorName || "").trim().toLowerCase(),
+          norm(r.supervisor) === norm(supervisorName),
       ) || null,
     [historyRecords, activeDate, activeShift, supervisorName],
   );
 
-  // When switching date / shift / supervisor, show what was already saved (or a blank form)
+  // Switching date / shift / supervisor shows what was saved, or a blank form.
   const existingId = existingRecord?.id;
   useEffect(() => {
-    if (existingRecord) {
-      const details = existingRecord.item_details || {};
-      const items = emptyItems();
-      CHECKLIST_ITEMS.forEach((it) => {
-        const v = details[it.id];
-        if (v && typeof v === "object") {
-          items[it.id] = { status: v.status || "PENDING", note: v.note || "" };
-        }
-      });
-      setItemStatuses(items);
-      const att = {};
-      (details.attendance || details["chk-0"]?.attendance || []).forEach((a) => {
-        if (a?.id != null && a.status && a.status !== "UNMARKED") {
-          att[a.id] = { status: a.status, reason: a.reason || "" };
-        }
-      });
-      setAttendance(att);
-      setGeneralNotes(existingRecord.general_notes || "");
-    } else {
-      setItemStatuses(emptyItems());
-      setAttendance({});
-      setGeneralNotes("");
-    }
+    setItemStatuses(itemsFromRecord(existingRecord));
+    setAttendance(attendanceMapFromRecord(existingRecord));
+    setGeneralNotes(existingRecord?.general_notes || "");
+    // Only reload the form when the selection changes, not on every history refresh.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [existingId, activeDate, activeShift, supervisorName]);
 
@@ -231,126 +363,42 @@ export function usePreProductionChecklistData(user) {
     setItemStatuses((prev) => {
       const next = { ...prev };
       CHECKLIST_ITEMS.forEach((it) => {
-        if (next[it.id].status === "PENDING") next[it.id] = { ...next[it.id], status: "PASS" };
+        if (next[it.id].status === ITEM_STATUS.PENDING) {
+          next[it.id] = { ...next[it.id], status: ITEM_STATUS.PASS };
+        }
       });
       return next;
     });
 
-  // ── Overall status: READY / NOT_READY / INCOMPLETE ──
-  const stats = useMemo(() => {
-    const total = CHECKLIST_ITEMS.length;
-    let passed = 0;
-    let failed = 0;
-    CHECKLIST_ITEMS.forEach((it) => {
-      const st = itemStatuses[it.id]?.status;
-      if (st === "PASS") passed++;
-      else if (st === "FAIL") failed++;
-    });
-    const pending = total - passed - failed;
-    // Stored values kept compatible with older records
-    const overallStatus =
-      failed > 0 ? "CRITICAL_BLOCKER" : pending === 0 ? "LINE_CLEARED_PASS" : "IN_PROGRESS";
-    return {
-      total,
-      passed,
-      failed,
-      pending,
-      checked: passed + failed,
-      readinessPct: total ? Math.round((passed / total) * 100) : 0,
-      overallStatus,
-    };
-  }, [itemStatuses]);
+  const stats = useMemo(() => computeStats(itemStatuses), [itemStatuses]);
 
-  // ── Save (one record per date + shift + supervisor; re-saving updates it) ──
-  const validate = (isArabic) => {
-    const missingNote = CHECKLIST_ITEMS.find(
-      (it) => itemStatuses[it.id]?.status === "FAIL" && !itemStatuses[it.id]?.note?.trim(),
-    );
-    if (missingNote) {
-      return isArabic
-        ? `اكتب وصف المشكلة في البند: ${missingNote.arabicTitle}`
-        : `Describe the problem for: ${missingNote.title}`;
-    }
-    const absentNoReason = attendanceList.find((a) => a.status === "ABSENT" && !a.reason.trim());
-    if (absentNoReason) {
-      return isArabic
-        ? `اكتب سبب غياب ${absentNoReason.name}`
-        : `Enter an absence reason for ${absentNoReason.name}`;
-    }
-    return "";
-  };
-
+  // ── Save ──
   const handleSave = async (isArabic) => {
-    const err = validate(isArabic);
+    if (isSaving) return;
+    const form = { activeDate, activeShift, supervisorName, stats, itemStatuses, attendanceList, generalNotes };
+
+    const err = validateForm(form, isArabic);
     if (err) {
       showToast("error", err);
       return;
     }
-    if (!supervisorName.trim()) {
-      showToast("error", isArabic ? "اختر المشرف." : "Select a supervisor.");
-      return;
-    }
 
     setIsSaving(true);
-    const payload = {
-      form_no: CHECKLIST_FORM_NO,
-      rev: "01",
-      date: activeDate,
-      shift: activeShift,
-      supervisor: supervisorName.trim(),
-      status: stats.overallStatus,
-      readiness_pct: stats.readinessPct,
-      passed_count: stats.passed,
-      failed_count: stats.failed,
-      total_items: stats.total,
-      item_details: {
-        ...itemStatuses,
-        attendance: attendanceList.map(({ id, name, company_id, status, reason }) => ({
-          id,
-          name,
-          company_id,
-          status,
-          reason,
-        })),
-      },
-      general_notes: generalNotes.trim(),
-    };
-
     try {
-      let saved;
-      if (existingRecord && typeof existingRecord.id === "number" && existingRecord.id < 1e12) {
-        const { data, error } = await supabase
-          .from("pre_production_checklists")
-          .update(payload)
-          .eq("id", existingRecord.id)
-          .select();
-        if (error) throw error;
-        saved = data?.[0] || { ...existingRecord, ...payload };
-      } else {
-        const { data, error } = await supabase
-          .from("pre_production_checklists")
-          .insert([{ ...payload, created_at: new Date().toISOString() }])
-          .select();
-        if (error) throw error;
-        saved = data?.[0] || { ...payload, id: Date.now() };
-      }
+      const updateId = existingRecord && isDbId(existingRecord.id) ? existingRecord.id : null;
+      const saved = await writeRecord(updateId, buildPayload(form));
       setHistoryRecords((prev) => {
         const next = [saved, ...prev.filter((r) => r.id !== saved.id && r.id !== existingRecord?.id)];
-        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(next));
+        writeCache(next);
         return next;
       });
-      showToast(
-        "success",
-        isArabic ? "تم حفظ الفحص بنجاح." : "Checklist saved successfully.",
-      );
+      showToast("success", isArabic ? "تم حفظ الفحص بنجاح." : "Checklist saved successfully.");
     } catch (e) {
       console.warn("Checklist save error:", e);
-      showToast(
-        "error",
-        isArabic
-          ? "تعذر الحفظ — تحقق من الاتصال وحاول مرة أخرى."
-          : "Save failed — check the connection and try again.",
-      );
+      const base = isArabic
+        ? "تعذر الحفظ — تحقق من الاتصال وحاول مرة أخرى."
+        : "Save failed — check the connection and try again.";
+      showToast("error", e?.message ? `${base} (${e.message})` : base);
     } finally {
       setIsSaving(false);
     }
@@ -359,14 +407,14 @@ export function usePreProductionChecklistData(user) {
   const handleDeleteHistory = async (id, isArabic) => {
     if (!isAdmin) return;
     if (!window.confirm(isArabic ? "حذف هذا السجل؟" : "Delete this record?")) return;
-    const { error } = await supabase.from("pre_production_checklists").delete().eq("id", id);
+    const { error } = await supabase.from(TABLE).delete().eq("id", id);
     if (error) {
       showToast("error", isArabic ? "تعذر الحذف." : "Delete failed.");
       return;
     }
     setHistoryRecords((prev) => {
       const next = prev.filter((r) => r.id !== id);
-      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(next));
+      writeCache(next);
       return next;
     });
   };
