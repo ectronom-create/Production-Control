@@ -28,6 +28,7 @@ import { useLine } from "../context/LineContext";
 import { LINES, lineKey, lineForProductType } from "../constants/lines";
 import { getTodayString } from "../utils/date";
 import BatchStatusModal from "../components/batches/BatchStatusModal";
+import DownloadMasterButton from "../components/batches/DownloadMasterButton";
 import {
   BATCH_STAGES,
   getBatchStage,
@@ -846,6 +847,8 @@ export default function Batches() {
             <RefreshCw size={15} />
             {isArabic ? "تحديث" : "Refresh"}
           </button>
+
+          <DownloadMasterButton />
 
           <button
             type="button"
