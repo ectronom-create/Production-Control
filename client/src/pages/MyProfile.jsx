@@ -8,7 +8,9 @@ import {
   ClipboardCheck,
   Camera,
   Save,
+  FileText,
 } from "lucide-react";
+import ProductionSummaryButton from "../components/ProductionSummaryButton";
 import { supabase } from "../supabaseClient";
 import { useAuth } from "../context/AuthContext";
 import { useLanguage } from "../context/LanguageContext";
@@ -218,6 +220,12 @@ export default function MyProfile() {
           </div>
         </div>
       </div>
+
+      {user?.access === "admin" && (
+        <Section icon={FileText} title={L("تقرير الإنتاج المختصر", "Production summary report")}>
+          <ProductionSummaryButton />
+        </Section>
+      )}
 
       {/* Evaluation (phase 3) */}
       <Section icon={ClipboardCheck} title={L("تقييمي", "My evaluation")}>
