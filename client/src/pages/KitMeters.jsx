@@ -21,6 +21,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { getTodayString, getBatchStatus } from "../utils/kitStatus";
+import SimStockPanel from "../components/kits/SimStockPanel";
 
 const LOCAL_STORAGE_KEY_BASE = "ectron_kit_meters_records";
 
@@ -510,6 +511,8 @@ export default function KitMeters() {
           </button>
         )}
       </div>
+
+      <SimStockPanel />
 
       {/* ── Summary Counters ── */}
       <div className="kpi-grid">

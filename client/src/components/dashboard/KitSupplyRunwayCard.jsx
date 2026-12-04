@@ -635,7 +635,9 @@ export default function KitSupplyRunwayCard({ kitMetrics, kitRunwayMetrics }) {
             <div
               style={{ fontSize: "0.74rem", color: "#1e40af", marginTop: 2 }}
             >
-              Total Finished Achieved
+              {kitRunwayMetrics.simMode
+                ? `Output · by SIM count since ${kitRunwayMetrics.simStart}`
+                : "Total Finished Achieved"}
             </div>
           </div>
 

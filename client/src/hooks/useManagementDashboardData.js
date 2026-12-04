@@ -103,6 +103,9 @@ export function useManagementDashboardData() {
   const [kitRecords, setKitRecords] = useState([]);
   const [shipmentBatches, setShipmentBatches] = useState([]);
   const [stoppages, setStoppages] = useState([]);
+  const [simCards, setSimCards] = useState([]);
+  // Defective meters logged before SIM tracking started (later ones are inside each report's SIM count)
+  const [defectsBeforeSim, setDefectsBeforeSim] = useState(null);
   const [loading, setLoading] = useState(true);
   const [lastSyncedAt, setLastSyncedAt] = useState(() => new Date());
   const [syncError, setSyncError] = useState(null);
@@ -195,6 +198,23 @@ export function useManagementDashboardData() {
     setSyncError(null);
     try {
       const since = new Date(Date.now() - 35 * DAY_MS).toISOString();
+      const simRes = await supabase.from("sim_cards").select("*").eq("line", line).order("date", { ascending: true });
+      // History entries (counts_in_stock = false) are records only, not stock
+      const simRows = !simRes.error ? (simRes.data || []).filter((c) => c.counts_in_stock !== false) : [];
+      setSimCards(simRows);
+      const simStartDate = simRows[0]?.date || null;
+      if (simStartDate) {
+        const before = await supabase
+          .from("defective_meters")
+          .select("id", { count: "exact", head: true })
+          .eq("line", line)
+          .neq("status", "RETURNED_TO_LINE")
+          .lt("logged_at", simStartDate);
+        setDefectsBeforeSim(before.error ? null : before.count ?? null);
+      } else {
+        setDefectsBeforeSim(null);
+      }
+
       const [prodRes, kitRes, defectMetersRes, batchesRes, settingsRes, stopRes] = await Promise.allSettled([
         supabase
           .from("production_records")
@@ -335,6 +355,11 @@ export function useManagementDashboardData() {
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "stoppages" },
+        triggerDebouncedFetch,
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "sim_cards" },
         triggerDebouncedFetch,
       )
       .subscribe();
@@ -889,8 +914,23 @@ export function useManagementDashboardData() {
   const kitRunwayMetrics = useMemo(() => {
     const received = kitMetrics.receivedKits || 0;
     const achieved = productionMetrics.overallCompleted || 0;
-    const actualDefects = defectMetrics.actualPhysicalDefects ?? 0;
-    const consumed = achieved + actualDefects;
+    const simStart = simCards[0]?.date || null;
+    let consumed;
+    let actualDefects;
+    if (simStart && defectsBeforeSim != null) {
+      // From the SIM start date each report's SIM count is the kits used (defects included);
+      // before it: output + defective meters logged then.
+      const baseDefects = targets.baselineDefects != null ? Number(targets.baselineDefects) : 4250;
+      actualDefects = baseDefects + defectsBeforeSim;
+      consumed = records.reduce((sum, r) => {
+        const ach = parseInt(r.achieved, 10) || 0;
+        if (r.date >= simStart) return sum + (r.sims_used != null ? parseInt(r.sims_used, 10) || 0 : ach);
+        return sum + ach;
+      }, 0) + actualDefects;
+    } else {
+      actualDefects = defectMetrics.actualPhysicalDefects ?? 0;
+      consumed = achieved + actualDefects;
+    }
     const remaining = Math.max(0, received - consumed);
 
     // Calculate recent 7-day average production to support Adaptive Runway
@@ -907,9 +947,13 @@ export function useManagementDashboardData() {
     const consumedPct = received > 0 ? (consumed / received) * 100 : 0;
     const remainingPct = received > 0 ? (remaining / received) * 100 : 0;
 
+    const simMode = !!(simStart && defectsBeforeSim != null);
     return {
       received,
-      achieved,
+      // In SIM mode this is the kits used by reports (SIM counts from the start date, output before it)
+      achieved: simMode ? consumed - actualDefects : achieved,
+      simMode,
+      simStart,
       actualDefects,
       consumed,
       remaining,
@@ -928,8 +972,29 @@ export function useManagementDashboardData() {
     records,
     targets.consumptionRateMode,
     targets.fixedConsumptionRate,
-    targets.dailyProd
+    targets.dailyProd,
+    targets.baselineDefects,
+    simCards,
+    defectsBeforeSim,
   ]);
+
+  // SIM card stock: deliveries (sim_cards) minus the SIM count of every report from the first delivery date
+  const simMetrics = useMemo(() => {
+    if (!simCards.length) return { tracked: false, received: 0, used: 0, remaining: 0, runwayDays: 0, startDate: null, missing: 0 };
+    const startDate = simCards[0].date;
+    const received = simCards.reduce((s, c) => s + (parseInt(c.quantity, 10) || 0), 0);
+    // Only the SIM count typed in the report; the output includes re-tested defects that already had a SIM
+    let used = 0;
+    let missing = 0;
+    records.forEach((r) => {
+      if (!r.date || r.date < startDate) return;
+      if (r.sims_used == null) missing += 1;
+      else used += parseInt(r.sims_used, 10) || 0;
+    });
+    const remaining = Math.max(0, received - used);
+    const rate = kitRunwayMetrics.dailyRate || targets.dailyProd || 1;
+    return { tracked: true, startDate, received, used, remaining, runwayDays: remaining / rate, missing, deliveries: simCards };
+  }, [simCards, records, kitRunwayMetrics.dailyRate, targets.dailyProd]);
 
   // Daily totals by date
   const dailyTotals = useMemo(() => {
@@ -1124,6 +1189,7 @@ export function useManagementDashboardData() {
     defectMetrics,
     topDefectCodes,
     kitRunwayMetrics,
+    simMetrics,
     burnupData,
     dailySeries,
     shiftTotals,

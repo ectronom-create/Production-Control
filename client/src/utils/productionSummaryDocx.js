@@ -148,6 +148,13 @@ export function buildSummary(data, isArabic) {
         value: num(kr.remaining),
         detail: L(`يكفي حوالي ${runwayDays} يوم`, `about ${runwayDays} days`),
       },
+      ...(data.simMetrics?.tracked
+        ? [{
+            label: L("شرائح SIM متوفرة", "SIM cards in stock"),
+            value: num(data.simMetrics.remaining),
+            detail: L(`يكفي حوالي ${Math.floor(data.simMetrics.runwayDays || 0)} يوم`, `about ${Math.floor(data.simMetrics.runwayDays || 0)} days`),
+          }]
+        : []),
       {
         label: L("الشحنة القادمة", "Next kit delivery"),
         value: next ? fmtDate(next.date, isArabic) : "—",

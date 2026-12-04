@@ -22,6 +22,7 @@ import { useLanguage } from "../context/LanguageContext";
 import { toLocalDateStr } from "../utils/date";
 import { useLine } from "../context/LineContext";
 import { LINES, lineKey } from "../constants/lines";
+import SimQtyField from "../components/production/SimQtyField";
 
 // Default shift target per line (three-phase 650, single-phase 1,600 a day / 2 shifts)
 const SHIFT_TARGET = { "3P": 650, "1P": 800 };
@@ -386,6 +387,10 @@ function getTodayString() {
   return getProductionDateAndShift().date;
 }
 
+// Team dropdown options: keep the current value visible even when it is not one
+// of the four teams (e.g. an admin's "Management"), so the form saves what it shows.
+const withCurrent = (teams, current) => (current && !teams.includes(current) ? [current, ...teams] : teams);
+
 export default function Production() {
   const { user } = useAuth();
   const { isArabic, t } = useLanguage();
@@ -399,12 +404,7 @@ export default function Production() {
   // State
   const [records, setRecords] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [availableTeams, setAvailableTeams] = useState([
-    "Team Alpha",
-    "Team Beta",
-    "Shift A",
-    "Management",
-  ]);
+  const [availableTeams, setAvailableTeams] = useState([]);
   const [supabaseConnected, setSupabaseConnected] = useState(true);
 
   // Modals state
@@ -425,6 +425,7 @@ export default function Production() {
   const [uploadTarget, setUploadTarget] = useState(defaultShiftTarget);
   const [uploadShift, setUploadShift] = useState(initialShiftInfo.shift); // 'Morning' or 'Evening'
   const [uploadFwQty, setUploadFwQty] = useState(0);
+  const [uploadSimQty, setUploadSimQty] = useState("");
   const [uploadTeamName, setUploadTeamName] = useState("");
   const [uploadNotes, setUploadNotes] = useState("");
   const [uploadError, setUploadError] = useState("");
@@ -440,6 +441,7 @@ export default function Production() {
   const [editAchieved, setEditAchieved] = useState(0);
   const [editTotalBoards, setEditTotalBoards] = useState(0);
   const [editFwQty, setEditFwQty] = useState(0);
+  const [editSimQty, setEditSimQty] = useState("");
   const [editTeamName, setEditTeamName] = useState("");
   const [editNotes, setEditNotes] = useState("");
   const [isUpdatingRecord, setIsUpdatingRecord] = useState(false);
@@ -487,28 +489,24 @@ export default function Production() {
   useEffect(() => {
     async function fetchTeams() {
       try {
+        // Teams = the supervisors' teams. Operators keep their details (supervisor,
+        // station) as JSON in team_name, so they are not teams.
         const { data } = await supabase
           .from("users")
-          .select("team_name");
-        const teamsSet = new Set(["Management"]);
-        if (data && data.length > 0) {
-          data.forEach((u) => {
-            if (u.team_name && u.team_name.trim())
-              teamsSet.add(u.team_name.trim());
-          });
-        }
-        if (records && records.length > 0) {
-          records.forEach((r) => {
-            if (r.team_name) {
-              const base = r.team_name
-                .split(" - ")[0]
-                .replace(/\[.*?\]/, "")
-                .trim();
-              if (base) teamsSet.add(base);
-            }
-          });
-        }
-        setAvailableTeams(Array.from(teamsSet).filter(Boolean));
+          .select("team_name, access");
+        const teamsSet = new Set();
+        (data || []).forEach((u) => {
+          const name = (u.team_name || "").trim();
+          if (u.access === "supervisor" && name && !name.startsWith("{")) teamsSet.add(name);
+        });
+        (records || []).forEach((r) => {
+          const base = (r.team_name || "")
+            .split(" - ")[0]
+            .replace(/\[.*?\]/, "")
+            .trim();
+          if (/^team\s/i.test(base)) teamsSet.add(base);
+        });
+        setAvailableTeams(Array.from(teamsSet).sort((a, b) => a.localeCompare(b)));
       } catch (e) {
         console.warn("Teams fetch error:", e);
       }
@@ -580,6 +578,7 @@ export default function Production() {
         setUploadDate(curShift.date);
         setUploadShift(curShift.shift);
         setShowUploadModal(true);
+        loadRecords();
         // Automatically sync FW QTY from Google Drive LOG.csv for this production shift
         syncFwForUpload(curShift.date, curShift.shift);
       } catch (err) {
@@ -651,8 +650,12 @@ export default function Production() {
 
   const handleSaveUpload = async () => {
     if (!parsedData) return;
-    setIsSaving(true);
     setUploadError("");
+    if (uploadSimQty === "" || uploadSimQty == null) {
+      setUploadError(isArabic ? "اكتب عدد شرائح SIM المستخدمة في الوردية." : "Enter the number of SIM cards used in the shift.");
+      return;
+    }
+    setIsSaving(true);
 
     const shiftLabel = uploadShift === "Evening" ? "Evening" : "Morning";
     const conflict = await findShiftConflict(uploadDate, shiftLabel, null, records, line);
@@ -677,6 +680,7 @@ export default function Production() {
       total_boards: parsedData.totalBoards || 0,
       achieved: parsedData.achieved || 0,
       updated_fw_qty: parseInt(uploadFwQty) || 0,
+      sims_used: parseInt(uploadSimQty, 10) || 0,
       entered_by: user?.name || "Admin",
       team_name: assignedTeam,
       notes: uploadNotes.trim(),
@@ -707,6 +711,7 @@ export default function Production() {
       setShowUploadModal(false);
       setParsedData(null);
       setUploadFwQty(0);
+      setUploadSimQty("");
       setUploadNotes("");
       setSaveSuccessMsg("Production report saved successfully!");
       setTimeout(() => setSaveSuccessMsg(""), 4000);
@@ -739,6 +744,7 @@ export default function Production() {
     setEditAchieved(record.achieved || 0);
     setEditTotalBoards(record.total_boards || 0);
     setEditFwQty(record.updated_fw_qty || 0);
+    setEditSimQty(record.sims_used ?? "");
 
     const baseTeam = record.team_name
       ? record.team_name
@@ -800,6 +806,7 @@ export default function Production() {
       achieved: safeAchieved,
       total_boards: safeBoards,
       updated_fw_qty: safeFw,
+      sims_used: editSimQty === "" || editSimQty == null ? null : parseInt(editSimQty, 10) || 0,
       overall_fpy: computedFpy,
       team_name: assignedTeam,
       notes: notesWithShift,
@@ -1025,6 +1032,7 @@ export default function Production() {
                 setUploadError("");
                 setUploadDate(getTodayString());
                 setShowUploadModal(true);
+                loadRecords();
               }}
             >
               <Upload size={18} />
@@ -1987,7 +1995,7 @@ export default function Production() {
                           onChange={(e) => setUploadTeamName(e.target.value)}
                           disabled={isSaving}
                         >
-                          {availableTeams.map((t) => (
+                          {withCurrent(availableTeams, uploadTeamName).map((t) => (
                             <option key={t} value={t}>
                               {t}
                             </option>
@@ -2098,6 +2106,13 @@ export default function Production() {
                     </span>
                   </div>
 
+                  <SimQtyField
+                    value={uploadSimQty}
+                    onChange={setUploadSimQty}
+                    achieved={parsedData?.achieved ?? null}
+                    disabled={isSaving}
+                  />
+
                   <div className="form-group">
                     <label
                       style={{ display: "flex", alignItems: "center", gap: 6 }}
@@ -2123,6 +2138,13 @@ export default function Production() {
               )}
             </div>
 
+            {parsedData && (uploadError || uploadSlotTaken) && (
+              <div className="modal-error" style={{ margin: "0 20px 10px" }}>
+                ⚠️{" "}
+                {uploadError ||
+                  conflictMessage(uploadSlotTaken, uploadDate, uploadShift === "Evening" ? "Evening" : "Morning", isArabic)}
+              </div>
+            )}
             <div className="modal-footer">
               <button
                 type="button"
@@ -2920,6 +2942,14 @@ export default function Production() {
                     )}
                   </div>
 
+                  <SimQtyField
+                    value={editSimQty}
+                    onChange={setEditSimQty}
+                    achieved={records.find((r) => r.id === editRecordId)?.achieved ?? null}
+                    disabled={isUpdatingRecord}
+                    required={false}
+                  />
+
                   <div className="form-group">
                     <label style={{ fontWeight: 700 }}>Team Name *</label>
                     <select
@@ -2928,7 +2958,7 @@ export default function Production() {
                       onChange={(e) => setEditTeamName(e.target.value)}
                       disabled={isUpdatingRecord}
                     >
-                      {availableTeams.map((t) => (
+                      {withCurrent(availableTeams, editTeamName).map((t) => (
                         <option key={t} value={t}>
                           {t}
                         </option>
